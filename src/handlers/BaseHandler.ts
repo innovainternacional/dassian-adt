@@ -4,7 +4,7 @@ import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { performance } from 'perf_hooks';
 import { createLogger } from '../lib/logger';
 import { parseAdtError } from '../lib/errors';
-import { NESTED_TYPES, encodeAbapName, buildFunctionModuleUrl } from '../lib/urlBuilder';
+import { NESTED_TYPES, encodeAbapName, buildFunctionModuleUrl, buildFunctionIncludeUrl } from '../lib/urlBuilder';
 
 /** Function signature matching Server.elicitInput — injected from AbapAdtServer. */
 export type ElicitFn = (params: any) => Promise<{ action: string; content?: Record<string, any> }>;
@@ -327,19 +327,44 @@ export abstract class BaseHandler {
       return this.resolveFunctionModuleUrl(name, fugr);
     }
 
+    // FUGR/I (function group includes: TOP, U01..UXX, F01.., $NN).
+    // If the parent function group is known, build the URL directly — this mirrors the
+    // working ADT endpoint /functions/groups/{fugr}/includes/{include}/source/main and avoids
+    // the search step entirely.
+    if (type.toUpperCase() === 'FUGR/I' && fugr) {
+      const objectUrl = buildFunctionIncludeUrl(fugr, name);
+      return { objectUrl, sourceUrl: `${objectUrl}/source/main` };
+    }
+
+    // No parent group given: search WITHOUT an object-type filter. ADT quickSearch with
+    // objectType=FUGR only returns function-group containers, never their includes, so a
+    // typed search would always come back empty for FUGR/I. The untyped search returns the
+    // include with its correct nested URL (…/includes/…); we pick that one.
+    const searchType = type.toUpperCase() === 'FUGR/I' ? '' : type.toUpperCase();
     const results = await this.withSession(() =>
-      this.adtclient.searchObject(name.toUpperCase(), type.toUpperCase(), 5)
+      this.adtclient.searchObject(name.toUpperCase(), searchType, 10)
     ) as any[];
 
     if (!results || results.length === 0) {
       throw new Error(`Could not find ${type} object named ${name}. Verify the name and that it exists on this system.`);
     }
 
-    const match = results.find((r: any) =>
-      (r.name || r['adtcore:name'] || '').toUpperCase() === name.toUpperCase()
-    ) || results[0];
+    const nameMatches = (r: any) =>
+      (r.name || r['adtcore:name'] || '').toUpperCase() === name.toUpperCase();
+    const urlOf = (r: any): string => r.url || r['adtcore:uri'] || r.uri || '';
 
-    const objectUrl: string = match.url || match['adtcore:uri'] || match.uri;
+    let match: any;
+    if (type.toUpperCase() === 'FUGR/I') {
+      // Prefer an exact name match whose URL is an include path.
+      match = results.find((r: any) => nameMatches(r) && urlOf(r).includes('/includes/'))
+           || results.find((r: any) => urlOf(r).includes('/includes/'))
+           || results.find(nameMatches)
+           || results[0];
+    } else {
+      match = results.find(nameMatches) || results[0];
+    }
+
+    const objectUrl: string = urlOf(match);
     if (!objectUrl) {
       throw new Error(`Search found ${name} but returned no URL. Result: ${JSON.stringify(match)}`);
     }
